@@ -491,6 +491,9 @@ pub(crate) mod add_result;
 /// Commit moves indexed documents from the intermediate uncompressed data structure in RAM
 /// to the final compressed data structure on disk.
 pub mod commit;
+/// Elasticsearch Query DSL adapter for SeekStorm.
+/// Provides compatibility layer for Elasticsearch-style queries and responses.
+pub mod elasticsearch_adapter;
 pub(crate) mod compatible;
 pub(crate) mod compress_postinglist;
 pub(crate) mod doc_store;

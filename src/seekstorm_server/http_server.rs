@@ -39,7 +39,8 @@ use crate::api_endpoints::DeleteApikeyRequest;
 use crate::api_endpoints::update_documents_api;
 use crate::api_endpoints::{GetDocumentRequest, delete_apikey_api};
 use crate::api_endpoints::{
-    GetIteratorRequest, get_iterator_api_get, get_iterator_api_post, hello_api, update_document_api,
+    GetIteratorRequest, elasticsearch_search_api, get_iterator_api_get, get_iterator_api_post,
+    hello_api, update_document_api,
 };
 use crate::api_endpoints::{SearchRequestObject, create_index_api};
 use crate::api_endpoints::{add_synonyms_api, get_index_info_api, set_synonyms_api};
@@ -212,6 +213,96 @@ pub(crate) async fn http_request_handler(
             Ok(Response::new(BoxBody::new(Full::new(
                 search_result_json.into(),
             ))))
+        }
+
+        // Elasticsearch-compatible _search endpoint
+        ("api", "v1", "index", _, "_search", _, &Method::POST) => {
+            let Some(apikey) = apikey_header else {
+                return HttpServerError::Unauthorized.into();
+            };
+            let Some(apikey_hash) = get_apikey_hash(apikey, &apikey_list).await else {
+                return HttpServerError::Unauthorized.into();
+            };
+
+            let Ok(index_id) = parts[3].parse() else {
+                return HttpServerError::IndexNotFound.into();
+            };
+
+            let apikey_list_ref = apikey_list.read().await;
+            let Some(apikey_object) = apikey_list_ref.get(&apikey_hash) else {
+                return HttpServerError::Unauthorized.into();
+            };
+
+            let Some(index_arc) = apikey_object.index_list.get(&index_id) else {
+                return HttpServerError::IndexNotFound.into();
+            };
+
+            let index_arc_clone = index_arc.clone();
+            drop(apikey_list_ref);
+
+            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let es_query: serde_json::Value = match serde_json::from_slice(&request_bytes) {
+                Ok(query) => query,
+                Err(e) => {
+                    return HttpServerError::BadRequest(e.to_string()).into();
+                }
+            };
+
+            match elasticsearch_search_api(&index_arc_clone, es_query).await {
+                Ok(es_response) => {
+                    let response_json = serde_json::to_vec(&es_response).unwrap();
+                    Ok(Response::new(BoxBody::new(Full::new(response_json.into()))))
+                }
+                Err(e) => HttpServerError::BadRequest(e).into(),
+            }
+        }
+
+        // Elasticsearch-compatible _search endpoint (GET with body)
+        ("api", "v1", "index", _, "_search", _, &Method::GET) => {
+            let Some(apikey) = apikey_header else {
+                return HttpServerError::Unauthorized.into();
+            };
+            let Some(apikey_hash) = get_apikey_hash(apikey, &apikey_list).await else {
+                return HttpServerError::Unauthorized.into();
+            };
+
+            let Ok(index_id) = parts[3].parse() else {
+                return HttpServerError::IndexNotFound.into();
+            };
+
+            let apikey_list_ref = apikey_list.read().await;
+            let Some(apikey_object) = apikey_list_ref.get(&apikey_hash) else {
+                return HttpServerError::Unauthorized.into();
+            };
+
+            let Some(index_arc) = apikey_object.index_list.get(&index_id) else {
+                return HttpServerError::IndexNotFound.into();
+            };
+
+            let index_arc_clone = index_arc.clone();
+            drop(apikey_list_ref);
+
+            // Try to get query from body first, otherwise use query params for simple searches
+            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let es_query: serde_json::Value = if request_bytes.is_empty() {
+                // Default match_all query
+                serde_json::json!({"query": {"match_all": {}}})
+            } else {
+                match serde_json::from_slice(&request_bytes) {
+                    Ok(query) => query,
+                    Err(e) => {
+                        return HttpServerError::BadRequest(e.to_string()).into();
+                    }
+                }
+            };
+
+            match elasticsearch_search_api(&index_arc_clone, es_query).await {
+                Ok(es_response) => {
+                    let response_json = serde_json::to_vec(&es_response).unwrap();
+                    Ok(Response::new(BoxBody::new(Full::new(response_json.into()))))
+                }
+                Err(e) => HttpServerError::BadRequest(e).into(),
+            }
         }
 
         ("api", "v1", "index", _, "query", _, &Method::GET) => {
