@@ -13,6 +13,7 @@ use utoipa::{OpenApi, ToSchema};
 
 use seekstorm::{
     commit::Commit,
+    elasticsearch_adapter::{ElasticsearchAdapter, ElasticsearchResponse},
     highlighter::{Highlight, highlighter},
     index::{
         AccessType, Close, DeleteDocument, DeleteDocuments, DeleteDocumentsByQuery, DistanceField,
@@ -1452,6 +1453,117 @@ pub(crate) async fn query_index_api(
     }
 }
 
+/// Query Index (Elasticsearch-compatible)
+///
+/// Query index using Elasticsearch Query DSL format.
+/// This endpoint provides compatibility for users migrating from Elasticsearch.
+///
+/// ## Supported Query Types
+/// - `match`, `match_all`, `match_phrase`
+/// - `multi_match`
+/// - `term`, `terms`
+/// - `bool` (must, should, must_not, filter)
+/// - `range`
+/// - `query_string`
+/// - `geo_distance`
+///
+/// ## Supported Aggregations
+/// - `terms`
+/// - `range`
+/// - `histogram`
+/// - `geo_distance`
+#[utoipa::path(
+    post,
+    tag = "Query",
+    path = "/api/v1/index/{index_id}/_search",
+    params(
+        ("apikey" = String, Header, description = "YOUR_SECRET_API_KEY",example="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        ("index_id" = u64, Path, description = "index id", example=0),
+    ),
+    request_body = serde_json::Value,
+    responses(
+        (status = 200, description = "Results found, returns Elasticsearch-format response", body = ElasticsearchResponse),
+        (status = BAD_REQUEST, description = "Invalid query format"),
+        (status = NOT_FOUND, description = "Index id does not exist"),
+        (status = UNAUTHORIZED, description = "api_key missing or invalid"),
+    )
+)]
+pub(crate) async fn elasticsearch_search_api(
+    index_arc: &IndexArc,
+    es_query: serde_json::Value,
+) -> Result<ElasticsearchResponse, String> {
+    let start_time = Instant::now();
+
+    let adapter = ElasticsearchAdapter::new();
+
+    // Convert ES query to SeekStorm format
+    let search_request = adapter
+        .convert_query(&es_query)
+        .map_err(|e| e.to_string())?;
+
+    // Execute the search
+    let result_object = index_arc
+        .search(
+            search_request.query.clone(),
+            search_request.query_type,
+            search_request.query.is_empty(), // enable_empty_query if query is empty (match_all)
+            search_request.offset,
+            search_request.length,
+            search_request.result_type,
+            false, // realtime
+            search_request.field_filter,
+            search_request.query_facets,
+            search_request.facet_filter,
+            search_request.result_sort,
+            QueryRewriting::SearchOnly,
+        )
+        .await;
+
+    let elapsed_time = start_time.elapsed().as_nanos();
+
+    // Get source fields filter
+    let return_fields_filter = search_request
+        .source_fields
+        .map(|fields| HashSet::from_iter(fields))
+        .unwrap_or_default();
+
+    // Collect documents and scores
+    let mut results: Vec<Document> = Vec::new();
+    let mut scores: Vec<(usize, f32)> = Vec::new();
+
+    if !index_arc.read().await.stored_field_names.is_empty() {
+        for result in result_object.results.iter() {
+            match index_arc
+                .read()
+                .await
+                .get_document(result.doc_id, false, &None, &return_fields_filter, &Vec::new())
+                .await
+            {
+                Ok(doc) => {
+                    results.push(doc);
+                    scores.push((result.doc_id, result.score));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Get index name
+    let index_name = index_arc.read().await.meta.name.clone();
+
+    // Convert to Elasticsearch format
+    let es_response = adapter.convert_results(
+        &results,
+        &scores,
+        result_object.result_count_total,
+        &result_object.facets,
+        elapsed_time,
+        Some(&index_name),
+    );
+
+    Ok(es_response)
+}
+
 #[derive(OpenApi, Default)]
 #[openapi(paths(
     hello_api,
@@ -1473,6 +1585,7 @@ pub(crate) async fn query_index_api(
     delete_document_by_object_api,
     query_index_api_post,
     query_index_api_get,
+    elasticsearch_search_api,
 ),
 tags(
     (name="Info", description="Return info about the server"),
